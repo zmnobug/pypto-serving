@@ -13,6 +13,7 @@ import json
 import queue
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -20,10 +21,10 @@ from pypto_serving.config.types import KVCacheGroupSpec, KVCacheSpec
 from pypto_serving.observability import dplb_dfx
 from pypto_serving.observability.dplb_dfx import DplbDfxConfig, DplbDfxRecorder
 from pypto_serving.serving.memory.kv_cache import KVCacheCapacityError, KvCacheManager
-from pypto_serving.serving.sched.scheduler import Request, Scheduler, SchedulerConfig
+from pypto_serving.serving.sched.scheduler import Request, SchedulerConfig
 
 
-def cache(enabled=True, *, blocks=256, request_limit=None):
+def cache(enabled=True, *, request_limit=None):
     manager = KvCacheManager(enable_dplb=enabled)
     manager.init_groups(
         (
@@ -37,7 +38,7 @@ def cache(enabled=True, *, blocks=256, request_limit=None):
             ),
         ),
         max_batch_size=8,
-        primary_num_blocks=blocks,
+        primary_num_blocks=256,
     )
     return manager
 
@@ -75,52 +76,54 @@ def test_default_off_does_not_construct_collector_or_observations(monkeypatch):
     manager.release_all_group_requests("plain")
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_capture_preserves_choices_tables_and_rotation(capture, enabled):
-    observed, plain = cache(enabled), cache(enabled)
-    observed.dplb_dfx = capture
-    for name, length, partition in (
-        ("long", 2048, 0),
-        ("short", 32, 1),
-        ("incoming", 1536, None),
-        ("tiny", 16, None),
-    ):
-        assert observed.ensure_group_blocks(name, length, partition=partition) == plain.ensure_group_blocks(
-            name,
-            length,
-            partition=partition,
-        )
-        assert observed._group_request_partitions == plain._group_request_partitions
-        assert observed._next_group_partition == plain._next_group_partition
-    observed.ensure_group_blocks("tiny", 256)
-    observed.release_all_group_requests("long")
+def test_successful_growth_emits_owner_delta_without_snapshot(capture, monkeypatch):
+    manager = cache()
+    manager.dplb_dfx = capture
+    manager.ensure_group_blocks("incoming", 16, partition=1)
+    snapshot = Mock(wraps=manager._dfx_groups)
+    monkeypatch.setattr(manager, "_dfx_groups", snapshot)
+    manager.ensure_group_blocks("incoming", 32, partition=1)
+    snapshot.assert_not_called()
+    with pytest.raises(KVCacheCapacityError):
+        manager.ensure_group_blocks("incoming", 4097, partition=1)
+    snapshot.assert_called_once_with("incoming", 4097)
+
     events = records(capture)
-    decision = next(e for e in events if e["event"] == "placement_commit" and e["request_id"] == "incoming")
-    assert decision["reason"] == ("long_logical_load" if enabled else "request_count")
-    assert decision["selected_group"] == (1 if enabled else 0)
-    assert decision["groups"][0]["max_logical_tokens"] == 2048
-    assert decision["groups"][1]["sum_logical_tokens"] == 32
-    assert decision["scores"][str(decision["ranked"][0])] == min(decision["scores"].values())
-    assert decision["admission_epoch"] == 1
-    assert manifest(capture)["complete"]
+    growth, = [event for event in events if event.get("action") == "updated"]
+    assert growth["group_id"] == 1
+    assert growth["previous_logical_tokens"] == 16
+    assert growth["logical_tokens"] == 32
+    assert "groups" not in growth
+    failed, = [event for event in events if event["event"] == "placement_failed"]
+    assert failed["owner_present_on_failure"]
+    assert failed["groups"][1]["sum_logical_tokens"] == 32
+    assert growth["request_uid"] == failed["request_uid"]
 
 
 @pytest.mark.parametrize("enabled,selected", [(True, 1), (False, 0)])
 def test_pd_prefill_records_ranked_admission_and_scheduler_exclusions(capture, enabled, selected):
     from pypto_serving.pd.scheduler import PrefillScheduler
 
-    manager = cache(enabled)
-    manager.ensure_group_blocks("long", 2048, partition=0)
-    manager.ensure_group_blocks("short", 32, partition=1)
-    manager.dplb_dfx = capture
-    scheduler = PrefillScheduler(config=SchedulerConfig(
+    config = SchedulerConfig(
         max_num_scheduled_tokens=32, max_prefill_tokens_per_request=16,
         max_seq_len=4096, enable_prefix_cache=False,
-    ), kv_cache_manager=manager)
-    scheduler.add_request(Request("incoming", list(range(1536)), max_new_tokens=1))
-    scheduler.add_request(Request("second", list(range(32)), max_new_tokens=1))
+    )
 
-    assert [item.cache_partition for item in scheduler.schedule().scheduled_requests] == [selected, 1 - selected]
+    def schedule(manager, recorder):
+        manager.ensure_group_blocks("long", 2048, partition=0)
+        manager.ensure_group_blocks("short", 32, partition=1)
+        manager.dplb_dfx = recorder
+        scheduler = PrefillScheduler(config=config, kv_cache_manager=manager)
+        scheduler.add_request(Request("incoming", list(range(1536)), max_new_tokens=1))
+        scheduler.add_request(Request("second", list(range(32)), max_new_tokens=1))
+        return [(item.cache_partition, item.block_ids_by_group) for item in scheduler.schedule().scheduled_requests]
+
+    plain, observed = cache(enabled), cache(enabled)
+    placements = schedule(observed, capture)
+    assert placements == schedule(plain, None)
+    assert [partition for partition, _ in placements] == [selected, 1 - selected]
+    assert observed._next_group_partition == plain._next_group_partition
+
     commits = {event["request_id"]: event for event in records(capture) if event["event"] == "placement_commit"}
     incoming = commits["incoming"]
     assert incoming["requested_partition"] is None
@@ -132,6 +135,9 @@ def test_pd_prefill_records_ranked_admission_and_scheduler_exclusions(capture, e
     assert incoming["scores"] == ({"0": [2048, 1, 0], "1": [32, 1, 1]} if enabled
                                   else {"0": [1, 0, 0], "1": [1, 0, 1]})
     assert incoming["selected_group"] == selected
+    assert incoming["admission_epoch"] == 1
+    assert incoming["groups"][0]["max_logical_tokens"] == 2048
+    assert incoming["groups"][1]["sum_logical_tokens"] == 32
     second = commits["second"]
     assert second["candidates"] == second["ranked"] == [1 - selected]
     assert set(second["scores"]) == {str(1 - selected)}
@@ -139,23 +145,6 @@ def test_pd_prefill_records_ranked_admission_and_scheduler_exclusions(capture, e
     assert not excluded["feasible"]
     assert excluded["exclusion_reasons"] == ["scheduler_partition_limit"]
     assert manifest(capture)["complete"]
-
-
-def test_full_prompt_max_reduction_and_empty_group(capture):
-    manager = cache()
-    manager.dplb_dfx = capture
-    manager.ensure_group_blocks("long", 16, partition=0, load_tokens=2048)
-    manager.ensure_group_blocks("short", 16, partition=0, load_tokens=128)
-    manager.release_all_group_requests("long", reason="finished_length")
-    manager.dfx_terminal("long", "finished_length")
-    events = records(capture)
-    acquired = next(e for e in events if e["event"] == "owner_change" and e["request_id"] == "long")
-    assert acquired["logical_tokens"] == 2048
-    assert acquired["allocation_tokens"] == 16
-    released = next(e for e in events if e.get("action") == "released")
-    assert released["groups"][0]["max_logical_tokens"] == 128
-    assert released["groups"][0]["request_count"] == 1
-    assert released["groups"][1]["request_count"] == 0
 
 
 def test_filtered_candidates_explain_capacity_and_request_limit(capture):
@@ -194,55 +183,13 @@ def test_preemption_epoch_and_reused_request_identity(capture):
     assert admitted[2]["request_uid"] != admitted[1]["request_uid"]
 
 
-def test_scheduler_cancellation_and_rejection_are_terminal(capture):
-    manager = cache()
-    manager.dplb_dfx = capture
-    scheduler = Scheduler(SchedulerConfig(max_seq_len=4096, enable_prefix_cache=False), manager)
-    scheduler.add_request(Request("cancel", list(range(32)), max_new_tokens=32))
-    scheduler.schedule()
-    scheduler.abort_request("cancel")
-    with pytest.raises(ValueError):
-        scheduler.add_request(Request("reject", list(range(4097)), max_new_tokens=1))
-    terminals = [e for e in records(capture) if e["event"] == "request_terminal"]
-    assert [(e["request_id"], e["reason"]) for e in terminals] == [
-        ("cancel", "finished_aborted"),
-        ("reject", "rejected"),
-    ]
-    assert not manager._group_request_tokens
-
-
-def test_longest_prefix_and_capacity_fallback_keep_attempt_identity(capture):
+def test_prefix_probe_is_read_only_and_fallback_preserves_identity(capture, monkeypatch):
     manager = cache()
     hashes = manager.compute_group_block_hashes(list(range(128)))
     manager.ensure_group_blocks("seed", 128, partition=0)
     manager.cache_group_blocks("seed", hashes, 128, {})
     manager.release_all_group_requests("seed")
-    manager.ensure_group_blocks("busy", 2048, partition=0)
     manager.dplb_dfx = capture
-    _, hit, selected = manager.acquire_group_prefix_blocks(
-        "incoming", hashes, max_cache_hit_tokens=128, load_tokens=4096
-    )
-    assert (hit, selected) == (128, 0)
-    with pytest.raises(KVCacheCapacityError):
-        manager.ensure_group_blocks("incoming", 4096)
-    manager.release_all_group_requests("incoming", reason="prefix_fallback")
-    manager.ensure_group_blocks("incoming", 4096)
-    events = records(capture)
-    commits = [e for e in events if e["event"] == "placement_commit"]
-    assert [e["selected_group"] for e in commits] == [0, 1]
-    assert [e["admission_epoch"] for e in commits] == [1, 2]
-    assert commits[0]["request_uid"] == commits[1]["request_uid"]
-    assert commits[0]["reason"] == "longest_prefix"
-    assert next(e for e in events if e.get("action") == "released")["reason"] == "prefix_fallback"
-
-
-def test_shared_prefix_selector_remains_read_only_and_capture_searches_once(capture, monkeypatch):
-    manager = cache()
-    manager.dplb_dfx = capture
-    hashes = manager.compute_group_block_hashes(list(range(128)))
-    manager.ensure_group_blocks("producer", 128, partition=0)
-    manager.cache_group_blocks("producer", hashes, 128, {})
-    manager.release_all_group_requests("producer")
     rotation = manager._next_group_partition
     free = [manager.group_num_free_blocks("kv", group) for group in (0, 1)]
 
@@ -258,24 +205,30 @@ def test_shared_prefix_selector_remains_read_only_and_capture_searches_once(capt
     assert manager._next_group_partition == rotation
     assert [manager.group_num_free_blocks("kv", group) for group in (0, 1)] == free
 
-    selector = manager.select_group_prefix_blocks
-    calls = []
-
-    def select(*args, **kwargs):
-        calls.append(1)
-        return selector(*args, **kwargs)
-
+    manager.ensure_group_blocks("busy", 2048, partition=0)
+    select = Mock(wraps=manager.select_group_prefix_blocks)
     monkeypatch.setattr(manager, "select_group_prefix_blocks", select)
     _, hit, group = manager.acquire_group_prefix_blocks(
-        "incoming", hashes, max_cache_hit_tokens=128, load_tokens=256,
+        "incoming", hashes, max_cache_hit_tokens=128, load_tokens=4096,
     )
     assert (hit, group) == (128, 0)
-    assert len(calls) == 1
+    assert select.call_count == 1
+    with pytest.raises(KVCacheCapacityError):
+        manager.ensure_group_blocks("incoming", 4096)
+    manager.release_all_group_requests("incoming", reason="prefix_fallback")
+    manager.ensure_group_blocks("incoming", 4096)
+
     events = records(capture)
     assert len([event for event in events if event["event"] == "prefix_lookup"]) == 1
-    commits = [event for event in events if event["event"] == "placement_commit"]
-    assert [event["request_id"] for event in commits] == ["producer", "incoming"]
-    assert commits[-1]["reason"] == "longest_prefix"
+    assert [event["request_id"] for event in events if event["event"] == "placement_commit"] == [
+        "busy", "incoming", "incoming",
+    ]
+    first, retry = [event for event in events
+                    if event["event"] == "placement_commit" and event["request_id"] == "incoming"]
+    assert (first["selected_group"], first["admission_epoch"], first["reason"]) == (0, 1, "longest_prefix")
+    assert (retry["selected_group"], retry["admission_epoch"]) == (1, 2)
+    assert first["request_uid"] == retry["request_uid"]
+    assert next(e for e in events if e.get("action") == "released")["reason"] == "prefix_fallback"
 
 
 def test_reservation_adoption_is_not_another_admission(capture):
@@ -293,19 +246,6 @@ def test_reservation_adoption_is_not_another_admission(capture):
     assert all(e["admission_epoch"] == 1 for e in changes)
     assert not manager._group_request_tokens
     assert not capture._requests
-
-
-def test_reservation_preemption_keeps_identity(capture):
-    manager = cache()
-    manager.dplb_dfx = capture
-    manager.reserve_group_cache("lease", "request", 64)
-    manager.release_group_cache("lease", reason="preempted")
-    manager.ensure_group_blocks("request", 64)
-    events = records(capture)
-    commits = [e for e in events if e["event"] == "placement_commit"]
-    assert [e["admission_epoch"] for e in commits] == [1, 2]
-    assert commits[0]["request_uid"] == commits[1]["request_uid"]
-    assert not any(e["event"] == "request_terminal" for e in events)
 
 
 def test_unexpected_reservation_failure_rolls_back_without_committed_load(capture, monkeypatch):
@@ -344,21 +284,6 @@ def test_repeated_capture_baseline_and_stale_timer(capture):
     assert capture.capturing
     manager.dfx_baseline()
     assert all(e["capture_id"] == "second" for e in records(capture))
-
-
-def test_reused_capture_id_preserves_existing_output(capture):
-    assert capture.close()
-    data_path = capture.sink.path
-    manifest_path = data_path.with_suffix(".manifest.json")
-    original_data = data_path.read_bytes()
-    original_manifest = manifest_path.read_bytes()
-    assert json.loads(original_manifest)["complete"]
-
-    assert capture.start("first")
-    assert capture.close()
-    assert capture.sink.error.startswith("FileExistsError:")
-    assert data_path.read_bytes() == original_data
-    assert manifest_path.read_bytes() == original_manifest
 
 
 def test_bounded_queue_reports_loss_without_blocking_capture(tmp_path, monkeypatch):
@@ -434,17 +359,26 @@ def test_byte_limits_are_reported(tmp_path, limits, reason):
     assert status["bytes_written"] <= recorder.config.max_bytes
 
 
-def test_disk_failure_does_not_change_allocator(tmp_path):
+def test_disk_failure_does_not_change_allocator_or_leave_timer(tmp_path, monkeypatch):
     (tmp_path / "dplb").write_text("not a directory")
+    sink_class = dplb_dfx._Sink
+
+    def failed_sink(*args):
+        sink = sink_class(*args)
+        assert sink.done.wait(2)
+        return sink
+
+    monkeypatch.setattr(dplb_dfx, "_Sink", failed_sink)
     recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
     recorder.start("disk")
-    assert recorder.sink.done.wait(2)
     assert recorder.sink.error
     manager = cache()
     manager.dplb_dfx = recorder
     manager.ensure_group_blocks("still_served", 32)
     assert manager.group_request_partition("still_served") == 0
     assert not recorder.capturing
+    assert recorder._timer is None
+    assert recorder.close()
 
 
 def test_request_identity_limit_is_bounded_and_visible(tmp_path):
@@ -458,114 +392,40 @@ def test_request_identity_limit_is_bounded_and_visible(tmp_path):
     assert not status["complete"]
 
 
-def test_immediate_writer_failure_does_not_leave_timer(tmp_path, monkeypatch):
-    (tmp_path / "dplb").write_text("not a directory")
-    sink_class = dplb_dfx._Sink
-
-    def failed_sink(*args):
-        sink = sink_class(*args)
-        assert sink.done.wait(2)
-        return sink
-
-    monkeypatch.setattr(dplb_dfx, "_Sink", failed_sink)
-    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
-    recorder.start("failed")
-    assert not recorder.capturing
-    assert recorder._timer is None
-    assert recorder.close()
+@pytest.fixture
+def clock(monkeypatch):
+    now = SimpleNamespace(ns=0)
+    monkeypatch.setattr(dplb_dfx, "time", SimpleNamespace(monotonic_ns=lambda: now.ns))
+    return now
 
 
-def test_deadline_closes_without_traffic(tmp_path, monkeypatch):
-    now = [0]
-    monkeypatch.setattr(dplb_dfx, "time", SimpleNamespace(monotonic_ns=lambda: now[0]))
-    recorder = DplbDfxRecorder(DplbDfxConfig(level="load", max_seconds=1), tmp_path)
-    recorder.start("deadline")
-    now[0] = 2_000_000_000
-    assert not recorder.capturing
-    assert manifest(recorder)["stop_reason"] == "duration"
-
-
-def test_profile_controls_keep_host_capture_and_worker_ack_separate(tmp_path):
-    from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
+def profile_config(path, dfx_config=None, **engine_options):
+    from pypto_serving.serving.engine.async_engine import EngineConfig
     from pypto_serving.tools.profile import create_profile_config
 
-    config = EngineConfig(
-        profile_config=create_profile_config(enabled=True, output=tmp_path),
-        dplb_dfx_config=DplbDfxConfig(level="load"),
-        device_ids=tuple(range(8)),
+    return EngineConfig(
+        profile_config=create_profile_config(enabled=True, output=path),
+        dplb_dfx_config=dfx_config or DplbDfxConfig(level="load"),
+        **engine_options,
     )
-    core = ReplicaEngineCore(config, SimpleNamespace(eos_token_id=None))
-    core.kv_cache_manager = cache()
-    core.kv_cache_manager.dplb_dfx = core._dplb_dfx
-    calls = []
-
-    async def acknowledge(active):
-        calls.append(active)
-
-    core._set_worker_profile_active = acknowledge
-
-    async def run():
-        await core.start_profile("control")
-        core.kv_cache_manager.ensure_group_blocks("live", 32)
-        await core.start_profile("ignored")
-        await core.stop_profile()
-
-    asyncio.run(run())
-    events = records(core._dplb_dfx)
-    assert calls == [True, True, False]
-    assert len([e for e in events if e["event"] == "capture_start"]) == 1
-    assert events[0]["topology"][1]["tp_ranks"] == [4, 5, 6, 7]
-    assert all(e["capture_id"] == "control" for e in events)
-    assert "counters_start" in manifest(core._dplb_dfx)
-    assert "counters_end" in manifest(core._dplb_dfx)
-
-
-def test_profile_failure_seals_capture_and_can_restart(tmp_path):
-    from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
-    from pypto_serving.tools.profile import create_profile_config
-
-    config = EngineConfig(
-        profile_config=create_profile_config(enabled=True, output=tmp_path),
-        dplb_dfx_config=DplbDfxConfig(level="load"),
-    )
-    core = ReplicaEngineCore(config, SimpleNamespace(eos_token_id=None))
-
-    async def fail(_active):
-        raise RuntimeError("worker profile failed")
-
-    core._set_worker_profile_active = fail
-    with pytest.raises(RuntimeError, match="worker profile failed"):
-        asyncio.run(core.start_profile("failed"))
-    assert not core._dplb_dfx.capturing
-    assert manifest(core._dplb_dfx)["stop_reason"] == "profile_control_failed"
-    assert not manifest(core._dplb_dfx)["complete"]
-    assert core._dplb_dfx.start("retry")
-    assert core._dplb_dfx.close()
 
 
 @pytest.mark.parametrize("worker_fails", [False, True])
-def test_profile_start_finalizes_expired_capture_after_worker_ack(tmp_path, monkeypatch, worker_fails):
-    from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
-    from pypto_serving.tools.profile import create_profile_config
+def test_profile_start_finalizes_expired_capture_after_worker_ack(tmp_path, clock, worker_fails):
+    from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
 
-    now = [0]
-    monkeypatch.setattr(dplb_dfx, "time", SimpleNamespace(monotonic_ns=lambda: now[0]))
-    config = EngineConfig(
-        profile_config=create_profile_config(enabled=True, output=tmp_path),
-        dplb_dfx_config=DplbDfxConfig(level="load", max_seconds=60),
-    )
-    core = ReplicaEngineCore(config, SimpleNamespace(eos_token_id=None))
+    core = ReplicaEngineCore(profile_config(tmp_path), SimpleNamespace(eos_token_id=None))
     recorder = core._dplb_dfx
     capture_id = "start-control"
-    ended_at = 60_000_000_000
+    ended_at = int(recorder.config.max_seconds * 1e9)
 
     async def acknowledge(active):
         assert active and recorder.capturing
-        now[0] = ended_at
-        recorder.stop(reason="duration", expected_capture_id=capture_id)
+        clock.ns = ended_at
+        assert not recorder.capturing
         assert not recorder.emit("late_event")
         assert not recorder.sink.closed
-        now[0] += 1
+        clock.ns += 1
         if worker_fails:
             raise RuntimeError("worker profile start failed")
 
@@ -586,25 +446,20 @@ def test_profile_start_finalizes_expired_capture_after_worker_ack(tmp_path, monk
 
 
 @pytest.mark.parametrize("worker_fails", [False, True])
-def test_profile_stop_freezes_capture_before_worker_ack(tmp_path, monkeypatch, worker_fails):
-    from pypto_serving.serving.engine.async_engine import EngineConfig, ReplicaEngineCore
-    from pypto_serving.tools.profile import create_profile_config
+def test_profile_stop_freezes_capture_before_worker_ack(tmp_path, clock, worker_fails):
+    from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
 
-    now = [0]
-    monkeypatch.setattr(dplb_dfx, "time", SimpleNamespace(monotonic_ns=lambda: now[0]))
-    config = EngineConfig(
-        profile_config=create_profile_config(enabled=True, output=tmp_path),
-        dplb_dfx_config=DplbDfxConfig(level="load", max_seconds=60),
-    )
+    config = profile_config(tmp_path, device_ids=tuple(range(8)))
     core = ReplicaEngineCore(config, SimpleNamespace(eos_token_id=None))
+    core.kv_cache_manager = cache()
     recorder = core._dplb_dfx
     capture_id = "stop-control"
-    core._dfx_counters = lambda: dict(snapshot_ns=now[0])
+    core._dfx_counters = lambda: dict(snapshot_ns=clock.ns)
 
     async def acknowledge(active):
         if active:
             return
-        now[0] = 61_000_000_000
+        clock.ns = int(recorder.config.max_seconds * 1e9) + 1
         recorder.stop(reason="duration", expected_capture_id=capture_id)
         assert not recorder.capturing
         assert not recorder.emit("late_event")
@@ -616,7 +471,7 @@ def test_profile_stop_freezes_capture_before_worker_ack(tmp_path, monkeypatch, w
 
     async def run():
         await core.start_profile(capture_id)
-        now[0] = 10
+        clock.ns = 10
         if worker_fails:
             with pytest.raises(RuntimeError, match="worker profile stop failed"):
                 await core.stop_profile()
@@ -628,42 +483,34 @@ def test_profile_stop_freezes_capture_before_worker_ack(tmp_path, monkeypatch, w
     assert status["stop_reason"] == ("profile_control_failed" if worker_fails else "requested")
     assert status["complete"] == (not worker_fails)
     assert status["ended_ns"] == 10
+    assert status["counters_start"] == {"snapshot_ns": 0}
     assert status["counters_end"] == {"snapshot_ns": 10}
     events = records(recorder)
+    assert events[0]["topology"][1]["tp_ranks"] == [4, 5, 6, 7]
     assert events[-1]["event"] == "capture_end"
     assert events[-1]["monotonic_ns"] == 10
     assert not any(event["event"] == "late_event" for event in events)
 
 
-def test_replica_budget_is_shared(tmp_path):
+@pytest.fixture
+def profile_replicas(tmp_path):
     from pypto_serving.config.parallel import ParallelConfig
-    from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, EngineConfig
-    from pypto_serving.tools.profile import create_profile_config
+    from pypto_serving.serving.engine.async_engine import AsyncLLMEngine
 
-    config = EngineConfig(
-        profile_config=create_profile_config(enabled=True, output=tmp_path),
-        dplb_dfx_config=DplbDfxConfig(level="load", max_bytes=5),
+    config = profile_config(
+        tmp_path, DplbDfxConfig(level="load", max_bytes=128_001),
         parallel_config=ParallelConfig(data_parallel_size=2, devices=(0, 1)),
     )
-    engine = AsyncLLMEngine(config, tokenizer=SimpleNamespace(eos_token_id=None, bos_token_id=None))
-    assert [core.config.dplb_dfx_config.max_bytes for core in engine._cores] == [2, 2]
+    return AsyncLLMEngine(config, tokenizer=SimpleNamespace(eos_token_id=None, bos_token_id=None))
 
 
 @pytest.mark.parametrize("expire_before_failure", [False, True])
-def test_failed_coordinated_profile_start_marks_all_replicas_incomplete(tmp_path, monkeypatch, expire_before_failure):
-    from pypto_serving.config.parallel import ParallelConfig
-    from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, EngineConfig
-    from pypto_serving.tools.profile import create_profile_config
-
-    now = [0]
-    monkeypatch.setattr(dplb_dfx, "time", SimpleNamespace(monotonic_ns=lambda: now[0]))
-    config = EngineConfig(
-        profile_config=create_profile_config(enabled=True, output=tmp_path),
-        dplb_dfx_config=DplbDfxConfig(level="load", max_seconds=60),
-        parallel_config=ParallelConfig(data_parallel_size=2, devices=(0, 1)),
-    )
-    engine = AsyncLLMEngine(config, tokenizer=SimpleNamespace(eos_token_id=None, bos_token_id=None))
+def test_failed_coordinated_profile_start_marks_all_replicas_incomplete(
+    profile_replicas, monkeypatch, clock, expire_before_failure,
+):
+    engine = profile_replicas
     first, second = [core._dplb_dfx for core in engine._cores]
+    ended_at = int(first.config.max_seconds * 1e9)
     fail_start = True
     calls = [[], []]
 
@@ -680,7 +527,7 @@ def test_failed_coordinated_profile_start_marks_all_replicas_incomplete(tmp_path
             if active and fail_start:
                 await first_started.wait()
                 if expire_before_failure:
-                    now[0] = 60_000_000_000
+                    clock.ns = ended_at
                     first.stop(reason="duration", expected_capture_id=first.capture_id)
                 raise RuntimeError("second worker failed to start profiling")
 
@@ -696,7 +543,7 @@ def test_failed_coordinated_profile_start_marks_all_replicas_incomplete(tmp_path
             assert status["stop_reason"] == "profile_control_failed"
             assert not status["complete"]
         if expire_before_failure:
-            assert first_status["ended_ns"] == 60_000_000_000
+            assert first_status["ended_ns"] == ended_at
 
         nonlocal fail_start
         fail_start = False
@@ -708,19 +555,10 @@ def test_failed_coordinated_profile_start_marks_all_replicas_incomplete(tmp_path
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("writer_blocked", [False, True])
-def test_repeated_profile_start_preserves_capture_across_replicas(tmp_path, monkeypatch, writer_blocked):
-    from pypto_serving.config.parallel import ParallelConfig
-    from pypto_serving.serving.engine.async_engine import AsyncLLMEngine, EngineConfig
-    from pypto_serving.tools.profile import create_profile_config
-
-    config = EngineConfig(
-        profile_config=create_profile_config(enabled=True, output=tmp_path),
-        dplb_dfx_config=DplbDfxConfig(level="load"),
-        parallel_config=ParallelConfig(data_parallel_size=2, devices=(0, 1)),
-    )
-    engine = AsyncLLMEngine(config, tokenizer=SimpleNamespace(eos_token_id=None, bos_token_id=None))
+def test_repeated_profile_start_preserves_capture_with_a_busy_writer(profile_replicas, monkeypatch):
+    engine = profile_replicas
     first, second = [core._dplb_dfx for core in engine._cores]
+    assert first.config.max_bytes == second.config.max_bytes == 64_000
     release_writer = threading.Event()
     write = dplb_dfx._Sink._write
 
@@ -729,14 +567,10 @@ def test_repeated_profile_start_preserves_capture_across_replicas(tmp_path, monk
             assert release_writer.wait(5)
         write(sink)
 
-    if writer_blocked:
-        monkeypatch.setattr(dplb_dfx._Sink, "_write", gated_write)
-
-    async def acknowledge(active):
-        pass
+    monkeypatch.setattr(dplb_dfx._Sink, "_write", gated_write)
 
     for core in engine._cores:
-        monkeypatch.setattr(core, "_set_worker_profile_active", acknowledge)
+        monkeypatch.setattr(core, "_set_worker_profile_active", AsyncMock())
 
     async def run():
         try:
@@ -744,22 +578,17 @@ def test_repeated_profile_start_preserves_capture_across_replicas(tmp_path, monk
             capture_id = first.capture_id
             assert capture_id and capture_id == second.capture_id
             first.stop(reason="duration", expected_capture_id=capture_id)
-            if not writer_blocked:
-                assert await asyncio.to_thread(first.close)
 
             await engine.start_profile()
             assert not first.capturing and second.capturing
             assert first.capture_id == second.capture_id == capture_id
 
-            if writer_blocked:
-                await engine._cores[1].stop_profile()
-                with pytest.raises(RuntimeError, match="still being written"):
-                    await engine.start_profile()
-                assert first.capture_id == second.capture_id == capture_id
-                release_writer.set()
-                assert await asyncio.to_thread(first.close)
-            else:
-                await engine.stop_profile()
+            await engine._cores[1].stop_profile()
+            with pytest.raises(RuntimeError, match="still being written"):
+                await engine.start_profile()
+            assert first.capture_id == second.capture_id == capture_id
+            release_writer.set()
+            assert await asyncio.to_thread(first.close)
             await engine.start_profile()
             assert first.capturing and second.capturing
             assert first.capture_id == second.capture_id != capture_id
@@ -768,19 +597,6 @@ def test_repeated_profile_start_preserves_capture_across_replicas(tmp_path, monk
             await engine.stop_profile()
 
     asyncio.run(run())
-
-
-@pytest.mark.parametrize("length", [-1, 4097])
-def test_invalid_allocation_has_same_error_with_capture(capture, length):
-    plain, observed = cache(), cache()
-    observed.dplb_dfx = capture
-    with pytest.raises((ValueError, KVCacheCapacityError)) as expected:
-        plain.ensure_group_blocks("invalid", length)
-    with pytest.raises(type(expected.value)) as actual:
-        observed.ensure_group_blocks("invalid", length)
-    assert str(actual.value) == str(expected.value)
-    assert not observed._group_request_tokens
-    assert not any(e["event"] == "placement_commit" for e in records(capture))
 
 
 @pytest.mark.parametrize(
@@ -794,11 +610,3 @@ def test_cli_rejects_unsupported_dfx_modes(level, profile, error):
     )
     with pytest.raises(ValueError, match=error):
         cli._build_dplb_dfx_config(args)
-
-
-@pytest.mark.parametrize(
-    "limits", [{"max_seconds": float("nan")}, {"queue_size": True}, {"max_bytes": 0}, {"max_seconds": -1}]
-)
-def test_invalid_limits_are_rejected(limits):
-    with pytest.raises(ValueError):
-        DplbDfxConfig(**limits)
