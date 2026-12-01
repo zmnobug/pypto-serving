@@ -194,10 +194,11 @@ for explicitly stopped captures. The live-identity limit emits null UID/epoch
 with `identity_status=request_limit`, increments `untracked_requests`, and
 marks the capture incomplete. No unbounded identity map is created.
 
-`complete=true` means the Host capture lost no records or tracked identities;
-requests can still be open at the boundary. It does not certify full request
-execution, a complete model trace, or device timing. Use the manifest and
-sequence gaps before analyzing any subset of the JSONL.
+`complete=true` means the Host capture lost no records or tracked identities,
+all tracked requests drained, and all planned steps have an outcome and runtime
+work coverage. A drain timeout marks the capture incomplete. A capture with no
+planned steps can be complete for Host events with runtime coverage marked
+`unavailable`. Check the manifest and event sequence before analyzing the JSONL.
 
 ## Validation and scope
 

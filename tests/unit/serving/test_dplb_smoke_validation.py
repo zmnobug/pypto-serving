@@ -161,6 +161,11 @@ def test_m2_validator_accepts_matching_events(smoke, scheduled_events):
 @pytest.mark.parametrize("fault,reason", [
     ("ordinal", "matching submitted step"),
     ("identity", "identity mismatch"),
+    ("invocation_id", "invocation identity mismatch"),
+    ("execution_slot", "invocation identity mismatch"),
+    ("pipeline_generation", "invocation identity mismatch"),
+    ("late_plan", "submitted after capture_end"),
+    ("late_outcome", "outside the drain boundary"),
     ("count", "active count mismatch"),
     ("tokens", "decode token mismatch"),
     ("group", "group aggregate mismatch"),
@@ -176,6 +181,12 @@ def test_m2_validator_rejects_corrupted_evidence(smoke, scheduled_events, fault,
         outcome["dispatch_ordinal"] += 1
     elif fault == "identity":
         outcome["requests"][0]["request_uid"] = "wrong"
+    elif fault in {"invocation_id", "execution_slot", "pipeline_generation"}:
+        outcome[fault] = "other-run" if fault == "invocation_id" else outcome[fault] + 1
+    elif fault == "late_plan":
+        events.insert(events.index(plan), events.pop())
+    elif fault == "late_outcome":
+        events.insert(events.index(outcome), events.pop())
     elif fault == "count":
         plan["active_count"] += 1
     elif fault == "tokens":
@@ -200,3 +211,12 @@ def test_m2_validator_explains_pending_boundary_steps(smoke, scheduled_events):
     events[-1]["in_flight_step_ids"] = [8]
     result = smoke["validate_scheduled_load"](events, topology)
     assert result["pending_at_capture_end"] == [8]
+
+
+def test_m2_validator_accepts_outcome_during_drain(smoke, scheduled_events):
+    events, topology = scheduled_events
+    outcome = next(event for event in events if event["event"] == "step_outcome")
+    end = events.pop()
+    end["in_flight_step_ids"] = [outcome["step_id"]]
+    events.insert(events.index(outcome), end)
+    assert smoke["validate_scheduled_load"](events, topology)["paired_steps"] == 1

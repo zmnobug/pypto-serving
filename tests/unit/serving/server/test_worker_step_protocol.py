@@ -96,7 +96,7 @@ def test_worker_can_collect_serial_prefill_work_after_execution():
         finished_request_ids=[],
         step_id=6,
     )
-    observed = worker._describe_last_prefill_work(command)
+    observed = worker._describe_last_prefill_work(command.prefill_requests)
     assert observed == {
         "status": "observed",
         "phase": "prefill",
@@ -345,6 +345,50 @@ def test_worker_uses_executor_packed_prefill_limits():
         new_requests=[], prefill_requests=requests, decode_requests=[], finished_request_ids=[],
     ))
     assert dispatched == [requests]
+
+
+@pytest.mark.parametrize("missing_chunk", [False, True])
+def test_serial_prefill_reports_rows_from_each_chunk(missing_chunk):
+    worker = WorkerProcess.__new__(WorkerProcess)
+    worker.model_record = SimpleNamespace(runtime_model=object())
+    last_prepared = None
+
+    def prefill(chunk, model, new_tokens, **kwargs):
+        nonlocal last_prepared
+        request, = chunk
+        if missing_chunk and request.request_id == "second":
+            return
+        valid = len(request.chunk_tokens)
+        group_rows = [dict(group_id=0, valid_rows=valid, physical_rows=8, padded_rows=8 - valid)]
+        last_prepared = dict(
+            status="observed", groups=[0],
+            request_rows=[dict(request_id=request.request_id, valid_rows=valid)],
+            group_rows=group_rows, valid_rows=valid, physical_rows=8, padded_rows=8 - valid,
+        )
+
+    def describe():
+        nonlocal last_prepared
+        result, last_prepared = last_prepared, None
+        return result
+
+    worker._batch_prefill = prefill
+    worker.executor = SimpleNamespace(max_prefill_batch_size=1, describe_last_prefill_work=describe)
+    requests = [PrefillRequest("first", [1, 2, 3], 0, [], cache_partition=0),
+                PrefillRequest("second", [1, 2], 0, [], cache_partition=0)]
+    result = worker._execute_step(StepCommand([], requests, [], []))
+
+    prepared = result.prepared_work
+    assert prepared["status"] == ("partial" if missing_chunk else "observed")
+    assert prepared["chunk_count"] == 2
+    assert prepared["observed_chunk_count"] == (1 if missing_chunk else 2)
+    expected = dict(valid_rows=3, physical_rows=8, padded_rows=5) if missing_chunk else dict(
+        valid_rows=5, physical_rows=16, padded_rows=11,
+    )
+    assert {field: prepared[field] for field in expected} == expected
+    assert prepared["group_rows"] == [dict(group_id=0, **expected)]
+    request_ids = ["first"] if missing_chunk else ["first", "second"]
+    assert prepared["request_ids"] == request_ids
+    assert [row["request_id"] for row in prepared["request_rows"]] == request_ids
 
 
 def test_worker_releases_preempted_state_before_same_command_reregistration():

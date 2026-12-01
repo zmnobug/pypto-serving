@@ -28,6 +28,10 @@ IDENTITY_FIELDS = (
     "owner_instance_id", "chip_rank", "run_id", "endpoint_dispatch_id",
     "task_slot", "group_index", "group_size", "pipeline_slot", "pipeline_generation",
 )
+COLLECTION_LOSS_FIELDS = (
+    "not_received_buffers", "unpublished_loss", "transport_retired",
+    "transport_retired_records", "unattributable_handoffs", "cut_failed_queues",
+)
 
 
 def interval_union_cycles(intervals: list[tuple[int, int]]) -> int:
@@ -197,10 +201,7 @@ def summarize_capture(raw: dict, identity: dict) -> dict:
         and collection.get("processing_complete") is True
         and collection.get("metadata_complete") is True
         and collection.get("verdict") == "published"
-        and all(collection.get(key) == 0 for key in (
-            "not_received_buffers", "unpublished_loss", "transport_retired",
-            "transport_retired_records", "unattributable_handoffs", "cut_failed_queues",
-        ))
+        and all(collection.get(key) == 0 for key in COLLECTION_LOSS_FIELDS)
         and not collection.get("recorded_window", False)
         and bool(intervals) and invalid_rows == 0
     )

@@ -150,10 +150,6 @@ class _Sink:
                 self.final_fields = fields
                 self.closed = True
 
-    def close(self, timeout: float = 2.0) -> bool:
-        self.seal("shutdown")
-        return self.done.wait(timeout)
-
     def _write(self) -> None:
         created = False
         try:
@@ -188,6 +184,7 @@ class _Sink:
 
     def _write_manifest(self) -> None:
         with self.lock:
+            coverage = self.final_fields.get("runtime_coverage", {})
             status = dict(
                 self.metadata | self.final_fields,
                 stop_reason=self.stop_reason,
@@ -203,6 +200,9 @@ class _Sink:
                 and self.queued_bytes == 0
                 and self.attempted == self.written
                 and self.stop_reason != "profile_control_failed"
+                and not self.final_fields.get("drain_timeout")
+                and not coverage.get("missing_step_ids")
+                and coverage.get("verdict") != "partial"
                 and not self.final_fields.get("untracked_requests", 0)
                 and not self.final_fields.get("open_request_count", 0),
             )
@@ -237,6 +237,7 @@ class DplbDfxRecorder:
         self.sink: _Sink | None = None
         self._active = False
         self._profile_start_pending = False
+        self._profile_stop_pending = False
         self._pending_end: tuple[str, dict] | None = None
         self._lock = threading.RLock()
         self._timer: threading.Timer | None = None
@@ -367,10 +368,6 @@ class DplbDfxRecorder:
                     self._maybe_complete_drain()
             return written
 
-    def _emit(self, event: str, **fields) -> bool:
-        """Emit an event while the profile-control lifecycle owns the lock."""
-        return self.emit(event, **fields)
-
     def _is_pending_event(self, event: str, fields: dict) -> bool:
         if event == "step_outcome":
             return fields.get("step_id") in self._draining_step_ids
@@ -433,9 +430,14 @@ class DplbDfxRecorder:
             **self._drain_fields,
         )
 
+    def _arm_drain_timer(self) -> None:
+        self._drain_timer = threading.Timer(self.config.drain_timeout, self._drain_timeout_reached)
+        self._drain_timer.daemon = True
+        self._drain_timer.start()
+
     def _drain_timeout_reached(self) -> None:
         with self._lock:
-            if not self._draining:
+            if not self._draining or threading.current_thread() is not self._drain_timer:
                 return
             self._seal(
                 self._drain_stop_reason or "requested",
@@ -449,9 +451,10 @@ class DplbDfxRecorder:
         observed = int(self._coverage.get("observed_steps", 0))
         runtime_observed = int(self._coverage.get("runtime_observed_steps", 0))
         runtime_unavailable = int(self._coverage.get("runtime_unavailable_steps", 0))
+        missing_step_ids = sorted(self._planned_step_ids - self._observed_step_ids)
         if planned == 0:
             verdict = "unavailable"
-        elif observed < planned:
+        elif missing_step_ids:
             verdict = "partial"
         elif runtime_unavailable or runtime_observed < observed:
             verdict = "partial"
@@ -463,7 +466,7 @@ class DplbDfxRecorder:
             verdict=verdict,
             planned_step_ids=sorted(self._planned_step_ids),
             observed_step_ids=sorted(self._observed_step_ids),
-            missing_step_ids=sorted(self._planned_step_ids - self._observed_step_ids),
+            missing_step_ids=missing_step_ids,
             open_request_count=open_request_count,
             **self._coverage,
         )
@@ -507,21 +510,6 @@ class DplbDfxRecorder:
             self._requests.pop(request_id, None)
             self._maybe_complete_drain()
 
-    def _end_collection(self, **fields) -> dict:
-        self._active = False
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
-        final_fields = dict(
-            ended_ns=time.monotonic_ns(),
-            untracked_requests=self._untracked_requests,
-            open_request_count=len(self._requests),
-            runtime_coverage=self._coverage_snapshot(len(self._requests)),
-            **fields,
-        )
-        self._requests.clear()
-        return final_fields
-
     def _seal(self, reason: str, **fields) -> None:
         self._active = False
         self._draining = False
@@ -543,7 +531,7 @@ class DplbDfxRecorder:
         self._drain_stop_reason = None
         self._drain_fields = {}
         self._drain_complete.set()
-        if self._profile_start_pending:
+        if self._profile_start_pending or self._profile_stop_pending:
             self._pending_end = (reason, final_fields)
         else:
             self.sink.seal(reason, **final_fields)
@@ -559,17 +547,16 @@ class DplbDfxRecorder:
                 fields["in_flight_step_ids"] = sorted(pending)
                 self.emit("capture_end", reason=reason, **fields)
                 self._active = False
+                if self._timer is not None:
+                    self._timer.cancel()
+                    self._timer = None
                 self._draining_step_ids = pending
                 if self._requests or self._draining_step_ids:
                     self._draining = True
                     self._drain_stop_reason = reason
                     self._drain_fields = dict(fields)
-                    self._drain_timer = threading.Timer(
-                        self.config.drain_timeout,
-                        self._drain_timeout_reached,
-                    )
-                    self._drain_timer.daemon = True
-                    self._drain_timer.start()
+                    if not self._profile_stop_pending:
+                        self._arm_drain_timer()
                 else:
                     self._seal(reason, **fields)
 
@@ -578,28 +565,50 @@ class DplbDfxRecorder:
         with self._lock:
             self._profile_start_pending = True
 
+    def _mark_profile_control_failed(self) -> None:
+        """Record a failed worker control operation across every drain state."""
+        if self._active:
+            self.stop(reason="profile_control_failed")
+            return
+        if self._draining:
+            self._drain_stop_reason = "profile_control_failed"
+            return
+        if self._pending_end is not None:
+            _, fields = self._pending_end
+            self._pending_end = ("profile_control_failed", fields)
+
     def finish_profile_start(self, *, failed: bool = False) -> None:
         with self._lock:
             if failed:
-                self.stop(reason="profile_control_failed")
+                self._mark_profile_control_failed()
             self._profile_start_pending = False
-            self._finish_pending_end(failed)
+            self._finish_pending_end()
 
     def begin_profile_stop(self, **fields) -> None:
-        """End Host collection now and defer the manifest until the worker reply."""
+        """Stop accepting new events while retaining in-flight lifecycle state."""
         with self._lock:
             if self.capturing:
-                self._emit("capture_end", reason="requested", **fields)
-                self._pending_end = ("requested", self._end_collection(**fields))
+                self._profile_stop_pending = True
+                # The worker reply follows submitted work. Bound the remaining
+                # drain after the reply, rather than cutting off that work here.
+                if self._drain_timer is not None:
+                    self._drain_timer.cancel()
+                    self._drain_timer = None
+                self.stop(reason="requested", **fields)
 
     def finish_profile_stop(self, *, failed: bool = False) -> None:
         with self._lock:
-            self._finish_pending_end(failed)
+            if failed:
+                self._mark_profile_control_failed()
+            self._profile_stop_pending = False
+            if self._draining and self._drain_timer is None:
+                self._arm_drain_timer()
+            self._finish_pending_end()
 
-    def _finish_pending_end(self, failed: bool) -> None:
-        if self._pending_end is not None:
+    def _finish_pending_end(self) -> None:
+        if self._pending_end is not None and not (self._profile_start_pending or self._profile_stop_pending):
             reason, fields = self._pending_end
-            self.sink.seal("profile_control_failed" if failed else reason, **fields)
+            self.sink.seal(reason, **fields)
             self._pending_end = None
 
     def close(self, *, reason: str = "shutdown", timeout: float = 2.0) -> bool:
@@ -620,10 +629,10 @@ class DplbDfxRecorder:
                 with self._lock:
                     if self._draining:
                         self._seal(
-                            drain_reason,
+                            self._drain_stop_reason or reason,
                             drain_timeout=True,
                             drain_pending_step_ids=sorted(self._draining_step_ids),
                             **self._drain_fields,
                         )
         sink = self.sink
-        return sink is None or sink.close(timeout)
+        return sink is None or sink.done.wait(timeout)

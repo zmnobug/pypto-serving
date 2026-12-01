@@ -584,10 +584,12 @@ def test_profile_start_finalizes_expired_capture_after_worker_ack(tmp_path, cloc
 
 
 @pytest.mark.parametrize("worker_fails", [False, True])
-def test_profile_stop_freezes_capture_before_worker_ack(tmp_path, clock, worker_fails):
+@pytest.mark.parametrize("pending_step", [False, True])
+def test_profile_stop_drains_capture_before_worker_ack(tmp_path, clock, worker_fails, pending_step):
     from pypto_serving.serving.engine.async_engine import ReplicaEngineCore
+    from pypto_serving.serving.sched.scheduler import SchedulerOutput
 
-    config = profile_config(tmp_path, device_ids=tuple(range(8)))
+    config = profile_config(tmp_path, DplbDfxConfig(level="load", drain_timeout=0.01), device_ids=tuple(range(8)))
     core = ReplicaEngineCore(config, SimpleNamespace(eos_token_id=None))
     core.kv_cache_manager = cache()
     recorder = core._dplb_dfx
@@ -599,8 +601,13 @@ def test_profile_stop_freezes_capture_before_worker_ack(tmp_path, clock, worker_
             return
         clock.ns = int(recorder.config.max_seconds * 1e9) + 1
         recorder.stop(reason="duration", expected_capture_id=capture_id)
+        assert not recorder.accepting_new_events
+        assert not recorder.emit("step_plan", step_id=12)
+        if pending_step:
+            await asyncio.sleep(0.05)
+            core._emit_dfx_step_outcome(11, SchedulerOutput(), {}, prepared_work={"status": "observed"})
+            recorder.terminal("live", "finished_length")
         assert not recorder.capturing
-        assert not recorder.emit("late_event")
         assert not recorder.sink.closed
         if worker_fails:
             raise RuntimeError("worker profile stop failed")
@@ -609,6 +616,13 @@ def test_profile_stop_freezes_capture_before_worker_ack(tmp_path, clock, worker_
 
     async def run():
         await core.start_profile(capture_id)
+        if pending_step:
+            recorder.request_fields("live")
+            assert recorder.emit("step_plan", step_id=11)
+            core._dfx_step_contexts[11] = dict(
+                capture_id=capture_id, invocation_id="test:11", execution_slot=1,
+                pipeline_generation=6, dispatch_ordinal=1, requests=[],
+            )
         clock.ns = 10
         if worker_fails:
             with pytest.raises(RuntimeError, match="worker profile stop failed"):
@@ -620,14 +634,19 @@ def test_profile_stop_freezes_capture_before_worker_ack(tmp_path, clock, worker_
     status = manifest(recorder)
     assert status["stop_reason"] == ("profile_control_failed" if worker_fails else "requested")
     assert status["complete"] == (not worker_fails)
-    assert status["ended_ns"] == 10
+    if not pending_step:
+        assert status["ended_ns"] == 10
+    assert status["open_request_count"] == 0
+    assert status["runtime_coverage"]["missing_step_ids"] == []
     assert status["counters_start"] == {"snapshot_ns": 0}
     assert status["counters_end"] == {"snapshot_ns": 10}
     events = records(recorder)
     assert events[0]["topology"][1]["tp_ranks"] == [4, 5, 6, 7]
-    assert events[-1]["event"] == "capture_end"
-    assert events[-1]["monotonic_ns"] == 10
-    assert not any(event["event"] == "late_event" for event in events)
+    boundary, = [event for event in events if event["event"] == "capture_end"]
+    assert boundary["monotonic_ns"] == 10
+    assert boundary["in_flight_step_ids"] == ([11] if pending_step else [])
+    tail = events[events.index(boundary) + 1:]
+    assert [event["event"] for event in tail] == (["step_outcome", "request_terminal"] if pending_step else [])
 
 
 @pytest.fixture
@@ -642,9 +661,9 @@ def profile_replicas(tmp_path):
     return AsyncLLMEngine(config, tokenizer=SimpleNamespace(eos_token_id=None, bos_token_id=None))
 
 
-@pytest.mark.parametrize("expire_before_failure", [False, True])
+@pytest.mark.parametrize("state_at_failure", ["active", "expired", "draining"])
 def test_failed_coordinated_profile_start_marks_all_replicas_incomplete(
-    profile_replicas, monkeypatch, clock, expire_before_failure,
+    profile_replicas, monkeypatch, clock, state_at_failure,
 ):
     engine = profile_replicas
     first, second = [core._dplb_dfx for core in engine._cores]
@@ -658,15 +677,22 @@ def test_failed_coordinated_profile_start_marks_all_replicas_incomplete(
         async def start_first(active):
             calls[0].append(active)
             if active:
+                if fail_start and state_at_failure == "draining":
+                    first.request_fields("live")
+                    assert first.emit("step_plan", step_id=11)
                 first_started.set()
+            elif fail_start and state_at_failure == "draining":
+                assert first.emit("step_outcome", step_id=11, prepared_work={"status": "observed"})
+                first.terminal("live", "finished_length")
 
         async def start_second(active):
             calls[1].append(active)
             if active and fail_start:
                 await first_started.wait()
-                if expire_before_failure:
+                if state_at_failure != "active":
                     clock.ns = ended_at
                     first.stop(reason="duration", expected_capture_id=first.capture_id)
+                    assert first.capturing == (state_at_failure == "draining")
                 raise RuntimeError("second worker failed to start profiling")
 
         monkeypatch.setattr(engine._cores[0], "_set_worker_profile_active", start_first)
@@ -680,8 +706,13 @@ def test_failed_coordinated_profile_start_marks_all_replicas_incomplete(
         for status in (first_status, second_status):
             assert status["stop_reason"] == "profile_control_failed"
             assert not status["complete"]
-        if expire_before_failure:
+        if state_at_failure != "active":
             assert first_status["ended_ns"] == ended_at
+        if state_at_failure == "draining":
+            coverage = first_status["runtime_coverage"]
+            assert coverage["verdict"] == "complete"
+            assert coverage["missing_step_ids"] == []
+            assert coverage["terminal_events"] == 1
 
         nonlocal fail_start
         fail_start = False
@@ -788,6 +819,7 @@ def test_runtime_coverage_counts_prepared_work(tmp_path):
     assert recorder.close()
     status = json.loads(recorder.sink.path.with_suffix(".manifest.json").read_text())
     coverage = status["runtime_coverage"]
+    assert status["complete"] is True
     assert coverage["verdict"] == "complete"
     assert coverage["planned_steps"] == 1
     assert coverage["observed_steps"] == 1
@@ -798,16 +830,30 @@ def test_runtime_coverage_counts_prepared_work(tmp_path):
 
 
 def test_runtime_coverage_marks_capture_end_in_flight_steps_partial(tmp_path):
-    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load", drain_timeout=0.01), tmp_path)
     assert recorder.start("in-flight")
     recorder.emit("step_plan", step_id=11)
     recorder.stop(reason="requested", in_flight_step_ids=[11])
     assert recorder.close()
     status = json.loads(recorder.sink.path.with_suffix(".manifest.json").read_text())
+    assert status["drain_timeout"] is True
+    assert status["complete"] is False
     coverage = status["runtime_coverage"]
     assert coverage["verdict"] == "partial"
     assert coverage["capture_end_in_flight_step_ids"] == [11]
     assert coverage["missing_step_ids"] == [11]
+
+
+def test_manifest_marks_paired_step_without_full_runtime_coverage_incomplete(tmp_path):
+    recorder = DplbDfxRecorder(DplbDfxConfig(level="load"), tmp_path)
+    assert recorder.start("partial-runtime")
+    assert recorder.emit("step_plan", step_id=11)
+    assert recorder.emit("step_outcome", step_id=11, prepared_work={"status": "partial"})
+    assert recorder.close()
+    status = manifest(recorder)
+    assert status["runtime_coverage"]["missing_step_ids"] == []
+    assert status["runtime_coverage"]["verdict"] == "partial"
+    assert status["complete"] is False
 
 
 def test_capture_drains_late_step_and_terminal_events(tmp_path):

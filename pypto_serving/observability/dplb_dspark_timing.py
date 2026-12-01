@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import tempfile
@@ -20,7 +19,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .dplb_device_timing import interval_union_cycles
+from .dplb_device_timing import COLLECTION_LOSS_FIELDS, interval_union_cycles
 
 
 def enable_single_pass_capture(config) -> None:
@@ -58,15 +57,8 @@ def enable_single_pass_capture(config) -> None:
     distributed_runner._collect_program_swimlane = collect_capture
 
 
-def _retain(source: Path, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.link(source, target)
-    except OSError:
-        shutil.copy2(source, target)
-
-
 def retain_capture(root: Path, compiled, invocation, prepared_decode: dict | None = None) -> None:
+    """Snapshot a completed launch while its runtime output is still owned by the caller."""
     from pypto.runtime._artifact_runtime import runtime_output_directory
 
     runtime_root = Path(runtime_output_directory(compiled)) / "dfx_outputs"
@@ -97,14 +89,19 @@ def _retain_artifacts(runtime_root: Path, compiled_root: Path, destination: Path
         "dispatch_program.timing.json",
         "scope_stats/scope_stats.jsonl",
     )
+    dispatches = sorted(
+        dispatch for dispatch in runtime_root.glob("rank[0-9]*/d[0-9]*") if (dispatch / artifacts[0]).is_file()
+    )
+    if not dispatches:
+        raise FileNotFoundError(f"No DSpark device records in {runtime_root}")
     programs = set()
-    for dispatch in sorted(runtime_root.glob("rank[0-9]*/d[0-9]*")):
-        if not (dispatch / artifacts[0]).is_file():
-            continue
+    for dispatch in dispatches:
         for filename in artifacts:
             candidate = dispatch / filename
             if candidate.is_file():
-                _retain(candidate, destination / dispatch.relative_to(runtime_root) / filename)
+                target = destination / dispatch.relative_to(runtime_root) / filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(candidate, target)
         marker = dispatch / "dispatch_program.timing.json"
         if not marker.is_file():
             marker = dispatch / "dispatch_program.json"
@@ -233,6 +230,21 @@ def summarize_dispatch(dispatch: Path, sites: dict[str, str]) -> dict:
     raw_frequency = raw["metadata"]["clock_freq_hz"]
     if type(raw_frequency) is not int or raw_frequency <= 0:
         raise ValueError("invalid device frequency")
+    collection = raw["metadata"].get("collection")
+    if collection is None:
+        collection = {}
+    if not isinstance(collection, dict):
+        raise ValueError("collection metadata must be an object")
+    incomplete_fields = [key for key in COLLECTION_LOSS_FIELDS if collection.get(key, 0) != 0]
+    incomplete_fields.extend(
+        key for key in ("processing_complete", "metadata_complete") if collection.get(key, True) is not True
+    )
+    if collection.get("verdict", "published") != "published":
+        incomplete_fields.append("verdict")
+    if collection.get("recorded_window", False):
+        incomplete_fields.append("recorded_window")
+    # Older raw captures have no collection envelope and remain observations.
+    usable = not incomplete_fields
 
     scope_error = None
     try:
@@ -286,25 +298,26 @@ def summarize_dispatch(dispatch: Path, sites: dict[str, str]) -> dict:
         "run_epoch": epoch,
         "clock_freq_hz": raw_frequency,
         "records": len(rows),
-        "record_coverage": "observed",
+        "record_coverage": "observed" if usable else "partial",
+        "incomplete_collection_fields": incomplete_fields,
         "scope_error": scope_error,
         "attention_kind_us": {
-            kind: us(interval_union_cycles(times[kind])) if scope_error is None else None
+            kind: us(interval_union_cycles(times[kind])) if usable and scope_error is None else None
             for kind in ATTENTION_KINDS
         },
         "attention_kind_aicore_records": {kind: len(value) for kind, value in times.items()},
-        "attention_busy_us": us(interval_union_cycles(attention_times)) if scope_error is None else None,
-        "device_window_us": us(envelope),
-        "device_busy_us": us(all_busy),
-        "in_window_idle_us": us(envelope - all_busy),
-        "dispatch_to_start_us": us(interval_union_cycles(waits)) if scheduler_matches else None,
+        "attention_busy_us": us(interval_union_cycles(attention_times)) if usable and scope_error is None else None,
+        "device_window_us": us(envelope) if usable else None,
+        "device_busy_us": us(all_busy) if usable else None,
+        "in_window_idle_us": us(envelope - all_busy) if usable else None,
+        "dispatch_to_start_us": us(interval_union_cycles(waits)) if usable and scheduler_matches else None,
         "dispatch_to_start_matched_records": scheduler_matches,
         "dispatch_to_start_status": (
             "observed"
-            if scheduler_matches == len(rows)
+            if usable and scheduler_matches == len(rows)
             else "partial"
-            if scheduler_matches
+            if scheduler_matches or not usable
             else "unavailable"
         ),
-        "receive_to_start_us": us(interval_union_cycles(received_waits)),
+        "receive_to_start_us": us(interval_union_cycles(received_waits)) if usable else None,
     }

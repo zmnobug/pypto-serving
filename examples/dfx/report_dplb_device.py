@@ -269,13 +269,17 @@ def analyze_case(case: Path) -> dict:
             error = str(exc)
         if not ranks and error is None:
             error = "missing device capture or compiled orchestration for this step"
+        partial_ranks = sorted(rank for rank, timing in ranks.items() if timing["record_coverage"] == "partial")
+        if partial_ranks:
+            error = f"incomplete device records for ranks {partial_ranks}"
         prepared = decode_work(plan, outcome, invocation or {})
         prefill = outcome.get("prepared_work") or {}
         request_outcomes = {row["request_id"]: row for row in outcome.get("requests", [])}
         groups = [group_row(group, prepared, ranks, request_outcomes) for group in plan["groups"]]
         active = [group for group in groups if group["state"] == "active"]
         comparable = (
-            key in trace_keys
+            error is None
+            and key in trace_keys
             and active
             and all(
                 group["state"] != "unknown"

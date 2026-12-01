@@ -23,7 +23,8 @@ import sys
 import time
 import zlib
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import RLock
@@ -35,7 +36,9 @@ from pypto.runtime import StackedDeviceTensor
 
 from pypto_serving.tools.profile import profile_span
 
-from pypto_serving.config.types import DecodeResult, KVCacheGroupSpec, PrefillResult, SamplingParams
+from pypto_serving.config.types import (
+    DecodeResult, DispatchInvocation, KVCacheGroupSpec, PrefillResult, SamplingParams,
+)
 from pypto_serving.model.common.runner.buffer_set import alloc_device_buffer
 
 from .task_args import (
@@ -80,6 +83,25 @@ from .weight_spec import pack_mx_scale
 
 
 MAX_PREFILL_TOKENS_PER_DP = 4096
+
+_profile_invocation: ContextVar[DispatchInvocation | None] = ContextVar("v41_profile_invocation", default=None)
+
+
+@contextmanager
+def _profile_batch(batch):
+    token = _profile_invocation.set(getattr(batch, "invocation", None))
+    try:
+        yield
+    finally:
+        _profile_invocation.reset(token)
+
+
+def _worker_run_span():
+    invocation = _profile_invocation.get()
+    return profile_span(
+        "v41.worker.run", cat="v41.host", level="verbose",
+        args=invocation.as_profile_args() if invocation is not None else None,
+    )
 
 
 # cache_resources
@@ -1337,7 +1359,7 @@ class DecodeForwardSegment:
             previous_reset = self.worker._reset_persistent_windows
             self.worker._reset_persistent_windows = False
             try:
-                with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
+                with _worker_run_span():
                     self.worker.run(self.program.compiled,
                                     *(bound[name] for name in self.param_names), config=self.run_config)
             except BaseException:
@@ -1434,7 +1456,9 @@ class V41ModelRunner:
             self.resources.release_request(key)
 
     def run_prefill(self, model, batch):
-        with profile_span('v41.V41ModelRunner.run_prefill', cat='v41.host', level='verbose'):
+        with _profile_batch(batch), profile_span(
+            'v41.V41ModelRunner.run_prefill', cat='v41.host', level='verbose',
+        ):
             with self._lock:
                 ledger = self._request_ledger()
                 requests = prefill_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
@@ -1550,7 +1574,9 @@ class V41ModelRunner:
             return DecodeResult(hidden_states=None, logits=owned_logits)
 
     def run_decode(self, model, batch):
-        with profile_span('v41.V41ModelRunner.run_decode', cat='v41.host', level='verbose'):
+        with _profile_batch(batch), profile_span(
+            'v41.V41ModelRunner.run_decode', cat='v41.host', level='verbose',
+        ):
             with self._lock:
                 ledger = self._request_ledger()
                 requests = decode_requests(batch, model.config, self.runtime, self.bindings.cache_groups)
@@ -1629,7 +1655,7 @@ class V41ModelRunner:
     def run_dspark_decode_batch(self, batch):
         """Consume the typed DSpark decode payload from a serving batch."""
         dispatch = DSparkDecodeDispatch.from_batch(batch)
-        with self._lock:
+        with self._lock, _profile_batch(batch):
             ledger = self._request_ledger()
             step = ledger.pending
             if step is None or tuple(request.request_id for request in step.requests) != tuple(dispatch.request_ids):
@@ -2693,7 +2719,7 @@ class PrefillForwardSegment:
             self.worker._reset_persistent_windows = False
             try:
                 arguments = self.arguments if sampling_inputs is None else {**self.arguments, **sampling_inputs}
-                with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
+                with _worker_run_span():
                     self.worker.run(self.program.compiled,
                                     *(arguments[name] for name in self.param_names),
                                     config=self.run_config)
@@ -3646,7 +3672,7 @@ class V41ResidentResources:
                 bound["draft_sin"] = self.dspark_buffers.rope_tables["draft_sin"]
                 for name in _DSPARK_RESIDENT_DECODE_SCRATCH:
                     bound[name] = self.dspark_buffers.decode_workspace[name]
-            with profile_span("v41.worker.run", cat="v41.host", level="verbose"):
+            with _worker_run_span():
                 self.worker.run(program.compiled,
                                 *(bound[name] for name in param_names), config=self.run_config)
 

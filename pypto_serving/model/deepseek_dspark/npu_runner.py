@@ -4267,13 +4267,16 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                     config=self._decode_run_config,
                     invocation=batch.invocation,
                 )
+            capture_dir = self._dplb_device_capture_dir
+            if capture_dir is not None and dispatch.invocation is not None:
+                # Wait on the dispatch lane before a later submission can
+                # clear or reuse this program's runtime output directory.
+                dispatch.wait()
         except RuntimeError as exc:
             raise RuntimeError(
                 "DSpark packed one-L2 decode dispatch failed "
                 f"(actual_batch={len(batch.request_ids)})"
             ) from exc
-        self._track_pending_decode_dispatch(inputs.buffer_slot, dispatch)
-        capture_dir = self._dplb_device_capture_dir
         if capture_dir is not None and dispatch.invocation is not None:
             from pypto_serving.observability.dplb_dspark_timing import retain_capture
 
@@ -4284,6 +4287,7 @@ class DSparkModelRunner(L3DispatchMixin, ModelRunner):
                 )
             except (OSError, ValueError):
                 logger.exception("Cannot retain DSpark DPLB device capture for step %d", dispatch.invocation.step_id)
+        self._track_pending_decode_dispatch(inputs.buffer_slot, dispatch)
         return _DSparkPendingDecode(
             dispatch=dispatch,
             inputs=inputs,
